@@ -2846,7 +2846,7 @@ async function readStaleCache(key) {
   }
 }
 
-async function writeStaleCache(key, payload) {
+async function writeStaleCache(key, payload, ttlSeconds = STALE_TTL_SECONDS) {
   try {
     if (typeof caches === "undefined" || !caches.default) return;
     await caches.default.put(
@@ -2854,7 +2854,7 @@ async function writeStaleCache(key, payload) {
       new Response(JSON.stringify(payload), {
         headers: {
           "content-type": "application/json",
-          "cache-control": `public, max-age=${STALE_TTL_SECONDS}`,
+          "cache-control": `public, max-age=${ttlSeconds}`,
         },
       })
     );
@@ -2877,6 +2877,15 @@ async function handleDetailList(url, pool, env) {
     }
 
     if (slug) {
+      // 同一个词反复搜是常态：命中最新的缓存就直接返回，既快又避开上游限流。
+      const freshKey = staleCacheKey("search-fresh", upstream.slug, [
+        keyword.toLowerCase(),
+      ]);
+      const fresh = await readStaleCache(freshKey);
+      if (fresh && Array.isArray(fresh.list)) {
+        return jsonResponse({ ...fresh, cached: true });
+      }
+
       try {
         let result;
         if (upstream.kind === "huangguo") {
@@ -2910,6 +2919,9 @@ async function handleDetailList(url, pool, env) {
           staleCacheKey("search", upstream.slug, [keyword.toLowerCase()]),
           payload
         );
+        if (payload.list.length) {
+          await writeStaleCache(freshKey, payload, 600);
+        }
         return jsonResponse(payload);
       } catch (error) {
         const err =

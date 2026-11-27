@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Search, ExternalLink, Calendar, Loader2, Copy, Check, Filter, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -382,6 +382,8 @@ export default function SearchResultsPage() {
     return sortedItems;
   };
 
+  const lastQueryRef = useRef<string>("");
+
   // 获取启用的搜索站点列表
   const getEnabledSites = (): SearchSite[] => {
     const savedSites = localStorage.getItem("search_sites");
@@ -465,7 +467,11 @@ export default function SearchResultsPage() {
 
   const performSearch = async (query: string) => {
     setIsLoading(true);
-    setMovieResults([]);
+    // 换了个词才清空；同一个词重搜时保留旧结果，避免失败后整页空白。
+    if (lastQueryRef.current !== query) {
+      setMovieResults([]);
+      lastQueryRef.current = query;
+    }
 
     try {
       // 搜索所有有权限的源，而不只是当前勾选的源
@@ -526,6 +532,10 @@ export default function SearchResultsPage() {
       });
 
       const allResults = searchResults.flat();
+      // 一个源都没返回内容时，明确告诉用户可能是超时，而不是"没有结果"。
+      if (!allResults.length && query) {
+        console.warn("搜索没有结果，可能是上游超时或源不可用");
+      }
       const normalizedQuery = normalizeTitle(query);
       allResults.sort((a, b) => {
         const aExact = normalizeTitle(a.title) === normalizedQuery ? 0 : 1;
