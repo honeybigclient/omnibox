@@ -162,6 +162,61 @@ function buildVtt(cues: SubCue[], offsetSeconds = 0): string {
   return `WEBVTT\n\n${body}\n`;
 }
 
+/** 观看进度：按「剧 id + 源 + 集号」存一个秒数，下次打开同一集自动续播。 */
+function progressKeyOf(vodId: string, source: string, episode: string) {
+  return `hgProgress:${vodId}|${source}|${episode}`;
+}
+
+function readProgress(
+  vodId: string | null,
+  source: string,
+  episode: string
+): number {
+  if (!vodId || !episode) return 0;
+  try {
+    const raw = localStorage.getItem(progressKeyOf(vodId, source, episode));
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as { t?: number };
+    const value = Number(parsed && parsed.t);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeProgress(
+  vodId: string | null,
+  source: string,
+  episode: string,
+  seconds: number
+) {
+  if (!vodId || !episode) return;
+  try {
+    localStorage.setItem(
+      progressKeyOf(vodId, source, episode),
+      JSON.stringify({ t: Math.max(0, Math.floor(seconds)), at: Date.now() })
+    );
+  } catch {
+    // 隐私模式下写不进去，忽略。
+  }
+}
+
+function clearProgress(vodId: string | null, source: string, episode: string) {
+  if (!vodId || !episode) return;
+  try {
+    localStorage.removeItem(progressKeyOf(vodId, source, episode));
+  } catch {
+    // 忽略。
+  }
+}
+
+function formatClock(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const mm = Math.floor(total / 60);
+  const ss = total % 60;
+  return `${mm}:${String(ss).padStart(2, "0")}`;
+}
+
 /** 判断一批字幕是不是已经是中文（按行统计，过半即视为中文剧）。 */
 function looksChineseCues(cues: SubCue[]): boolean {
   if (!cues.length) return false;
@@ -1023,6 +1078,12 @@ function PlayerPage() {
 
       // 监听视频播放完毕事件
       art.on("video:ended", () => {
+        // 播完就把进度清掉，下次点这一集从头开始。
+        const endedEp = sortedEpisodesRef.current.find(
+          (item) => item.url === currentSourceRef.current
+        );
+        clearProgress(vodId, sourceKey || "", String(endedEp?.number || ""));
+
         const source = currentSourceRef.current;
         const list = sortedEpisodesRef.current;
         const order = sortOrderRef.current;
@@ -1044,19 +1105,53 @@ function PlayerPage() {
 
       // 监听视频加载完成事件
       art.on("video:loadedmetadata", () => {
-        // 设置初始播放位置（跳过片头）
+        const ep = sortedEpisodesRef.current.find(
+          (item) => item.url === currentSourceRef.current
+        );
+        const episodeNumber = String(ep?.number || "");
+        const resume = readProgress(vodId, sourceKey || "", episodeNumber);
+        const duration = Number(art.duration) || 0;
+        // 进度太靠前（刚点开就关了）或已经快到结尾时，就不续播了。
+        if (resume > 10 && (!duration || resume < duration - 15)) {
+          art.currentTime = resume;
+          window.setTimeout(() => {
+            try {
+              art.notice.show = `已从 ${formatClock(resume)} 继续播放`;
+            } catch {
+              // 忽略。
+            }
+          }, 300);
+          return;
+        }
         if (skipStart > 0) {
           art.seek = skipStart;
         }
       });
 
       // 监听视频播放进度
+      let lastProgressSaveAt = 0;
+      const saveProgress = () => {
+        const ep = sortedEpisodesRef.current.find(
+          (item) => item.url === currentSourceRef.current
+        );
+        const episodeNumber = String(ep?.number || "");
+        const current = Number(art.currentTime) || 0;
+        if (!episodeNumber || current < 5) return;
+        writeProgress(vodId, sourceKey || "", episodeNumber, current);
+      };
+
       art.on("video:timeupdate", () => {
         const duration = art.duration;
         const currentTime = art.currentTime;
         // 如果接近片尾，自动跳过
         if (skipEnd > 0 && duration - currentTime <= skipEnd) {
           art.seek = duration;
+        }
+        // 每 5 秒记一次进度，别每次都写 localStorage。
+        const now = Date.now();
+        if (now - lastProgressSaveAt > 5000) {
+          lastProgressSaveAt = now;
+          saveProgress();
         }
       });
 
@@ -1184,6 +1279,19 @@ function PlayerPage() {
       const holder = window as unknown as { OmniboxPlayer?: unknown };
       delete holder.OmniboxPlayer;
       if (playerRef.current) {
+        // 关页面前把当前进度记下来，下次进来才能续播。
+        try {
+          const ep = sortedEpisodesRef.current.find(
+            (item) => item.url === currentSourceRef.current
+          );
+          const number = String(ep?.number || "");
+          const current = Number(playerRef.current.currentTime) || 0;
+          if (number && current > 5) {
+            writeProgress(vodId, sourceKey || "", number, current);
+          }
+        } catch {
+          // 忽略
+        }
         try {
           playerRef.current.destroy();
         } catch {
@@ -1194,6 +1302,25 @@ function PlayerPage() {
     },
     []
   );
+
+  // 切到后台（比如来了电话）也存一次进度，防止直接被杀掉。
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState !== "hidden") return;
+      const art = playerRef.current;
+      if (!art) return;
+      const ep = sortedEpisodesRef.current.find(
+        (item) => item.url === currentSourceRef.current
+      );
+      const number = String(ep?.number || "");
+      const current = Number(art.currentTime) || 0;
+      if (number && current > 5) {
+        writeProgress(vodId, sourceKey || "", number, current);
+      }
+    };
+    document.addEventListener("visibilitychange", onHidden);
+    return () => document.removeEventListener("visibilitychange", onHidden);
+  }, [vodId, sourceKey]);
 
   // --- Event Handlers ---
   const toggleSortOrder = () => {
