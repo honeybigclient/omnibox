@@ -3315,6 +3315,210 @@ function hashText(value) {
   return hash.toString(16);
 }
 
+/**
+ * 在线字幕：走 OpenSubtitles 官方 v1 API。
+ *
+ * 需要环境变量 OPENSUBTITLES_API_KEY（免费申请：opensubtitles.com → API consumers）。
+ * 可选 OPENSUBTITLES_USERNAME / OPENSUBTITLES_PASSWORD，配置后每天下载额度更高。
+ *
+ *   ?ac=subsearch&title=星际穿越&year=2014&type=movie&lang=zh-cn,en
+ *   ?ac=subdownload&file=123456
+ */
+async function opensubtitlesHeaders(env, json = false) {
+  const key = String((env && env.OPENSUBTITLES_API_KEY) || "").trim();
+  if (!key) return null;
+  const headers = {
+    "Api-Key": key,
+    "User-Agent": "Omnibox v1.0",
+    Accept: "application/json",
+  };
+  if (json) headers["Content-Type"] = "application/json";
+
+  const username = String((env && env.OPENSUBTITLES_USERNAME) || "").trim();
+  const password = String((env && env.OPENSUBTITLES_PASSWORD) || "").trim();
+  if (username && password) {
+    try {
+      const login = await fetchWithTimeout(
+        "https://api.opensubtitles.com/api/v1/login",
+        {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        },
+        12000
+      );
+      if (login.ok) {
+        const data = await login.json();
+        if (data && data.token) headers.Authorization = `Bearer ${data.token}`;
+      }
+    } catch {
+      // 登录失败就用匿名额度。
+    }
+  }
+  return headers;
+}
+
+async function handleSubSearch(url, request, env) {
+  const access = await checkAccess(request, env);
+  if (!access.ok) {
+    return jsonResponse({ error: access.error || "无权限" }, access.status || 403);
+  }
+
+  const headers = await opensubtitlesHeaders(env);
+  if (!headers) {
+    return jsonResponse(
+      {
+        error: "未配置 OPENSUBTITLES_API_KEY",
+        hint: "到 opensubtitles.com 注册后，在 API consumers 里生成 key，填进 Cloudflare 环境变量",
+      },
+      500
+    );
+  }
+
+  const title = String(url.searchParams.get("title") || "").trim();
+  const year = String(url.searchParams.get("year") || "").trim();
+  const type = String(url.searchParams.get("type") || "movie").trim();
+  const languages = String(url.searchParams.get("lang") || "zh-cn,zh-tw,en").trim();
+  if (!title) return jsonResponse({ error: "缺少 title" }, 400);
+
+  const params = new URLSearchParams({
+    query: title,
+    languages,
+    order_by: "download_count",
+    order_direction: "desc",
+  });
+  if (year) params.set("year", year);
+  if (type === "episode") params.set("type", "episode");
+
+  const started = Date.now();
+  let response;
+  try {
+    response = await fetchWithTimeout(
+      `https://api.opensubtitles.com/api/v1/subtitles?${params.toString()}`,
+      { headers },
+      15000
+    );
+  } catch (error) {
+    return jsonResponse(
+      { error: "字幕搜索失败", message: String((error && error.message) || error) },
+      502
+    );
+  }
+
+  if (!response.ok) {
+    const detail = String(await response.text()).slice(0, 200);
+    return jsonResponse({ error: `字幕接口 HTTP ${response.status}`, detail }, 502);
+  }
+
+  const payload = await response.json().catch(() => null);
+  const rows = (payload && Array.isArray(payload.data) ? payload.data : [])
+    .slice(0, 20)
+    .map((item) => {
+      const attrs = item.attributes || {};
+      const files = Array.isArray(attrs.files) ? attrs.files : [];
+      const file = files[0] || {};
+      const lang = (attrs.language || "").trim();
+      return {
+        fileId: file.file_id || null,
+        fileName: file.file_name || "",
+        language: lang,
+        release: attrs.release || "",
+        downloads: attrs.download_count || 0,
+        format: attrs.format || "",
+      };
+    })
+    .filter((item) => item.fileId);
+
+  return jsonResponse({ code: 1, ms: Date.now() - started, list: rows });
+}
+
+async function handleSubDownload(url, request, env) {
+  const access = await checkAccess(request, env);
+  if (!access.ok) {
+    return jsonResponse({ error: access.error || "无权限" }, access.status || 403);
+  }
+
+  const headers = await opensubtitlesHeaders(env, true);
+  if (!headers) {
+    return jsonResponse({ error: "未配置 OPENSUBTITLES_API_KEY" }, 500);
+  }
+
+  const fileId = String(url.searchParams.get("file") || "").trim();
+  if (!/^\d+$/.test(fileId)) {
+    return jsonResponse({ error: "缺少 file" }, 400);
+  }
+
+  let linkResponse;
+  try {
+    linkResponse = await fetchWithTimeout(
+      "https://api.opensubtitles.com/api/v1/download",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ file_id: Number(fileId) }),
+      },
+      15000
+    );
+  } catch (error) {
+    return jsonResponse({ error: "取下载地址失败" }, 502);
+  }
+
+  if (!linkResponse.ok) {
+    const detail = String(await linkResponse.text()).slice(0, 200);
+    return jsonResponse(
+      { error: `下载接口 HTTP ${linkResponse.status}`, detail },
+      502
+    );
+  }
+
+  const linkData = await linkResponse.json().catch(() => null);
+  const link = String((linkData && linkData.link) || "").trim();
+  if (!isHttpUrl(link)) {
+    return jsonResponse({ error: "下载接口没有返回地址" }, 502);
+  }
+
+  let fileResponse;
+  try {
+    fileResponse = await fetchWithTimeout(
+      link,
+      { headers: { "User-Agent": "Omnibox v1.0" } },
+      20000
+    );
+  } catch (error) {
+    return jsonResponse({ error: "下载字幕文件失败" }, 502);
+  }
+
+  const bytes = new Uint8Array(await fileResponse.arrayBuffer());
+  let text = "";
+  // OpenSubtitles 有时给 .gz，解压一下。
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    try {
+      const stream = new Response(bytes).body.pipeThrough(
+        new DecompressionStream("gzip")
+      );
+      text = await new Response(stream).text();
+    } catch {
+      text = "";
+    }
+  } else {
+    text = new TextDecoder("utf-8").decode(bytes);
+  }
+
+  if (!text || /PK\x03\x04/.test(text.slice(0, 8))) {
+    return jsonResponse(
+      { error: "字幕是压缩包格式，暂时不支持自动解压，换一条试试" },
+      502
+    );
+  }
+
+  return jsonResponse({
+    code: 1,
+    size: text.length,
+    language: String((linkData && linkData.language) || ""),
+    content: text,
+  });
+}
+
 /** 已登录用户把任意播放地址换成带签名的代理地址（给浏览器解析出的地址用）。 */
 async function handleSignProxy(url, request, env) {
   if (!getEmail(request)) {
@@ -5970,6 +6174,14 @@ export async function onRequest(context) {
 
   if (ac === "translate" && request.method === "POST") {
     return handleTranslate(url, request, env);
+  }
+
+  if (ac === "subsearch") {
+    return handleSubSearch(url, request, env);
+  }
+
+  if (ac === "subdownload") {
+    return handleSubDownload(url, request, env);
   }
 
   if (ac === "upstreams") {

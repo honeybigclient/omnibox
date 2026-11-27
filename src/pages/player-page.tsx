@@ -496,6 +496,10 @@ function PlayerPage() {
   const [subTranslating, setSubTranslating] = useState(false);
   const [subStatus, setSubStatus] = useState("");
   const subUrlRef = useRef<string | null>(null);
+  const [subResults, setSubResults] = useState<
+    { fileId: number; fileName: string; language: string; release: string }[]
+  >([]);
+  const [subSearching, setSubSearching] = useState(false);
   const needRecreateRef = useRef(true);
   const fullscreenTimerRef = useRef<number | null>(null);
   if (playerIdentityRef.current !== playerIdentity) {
@@ -1256,6 +1260,61 @@ function PlayerPage() {
     setSubStatus(`已载入 ${cues.length} 行`);
   };
 
+  const searchOnlineSubtitles = async () => {
+    if (!movieDetails?.vod_name || subSearching) return;
+    setSubSearching(true);
+    setSubStatus("正在搜索在线字幕…");
+    try {
+      const year = String(movieDetails.vod_year || "").trim();
+      const epNumber = sortedEpisodes.find((ep) => ep.url === currentSource)?.number;
+      const isSeries = sortedEpisodes.length > 1;
+      const params = new URLSearchParams({
+        title: movieDetails.vod_name,
+        lang: "zh-cn,zh-tw,en",
+        type: isSeries ? "episode" : "movie",
+      });
+      if (/^\d{4}$/.test(year)) params.set("year", year);
+      if (isSeries && epNumber) params.set("episode", String(epNumber));
+      const response = await fetch(`/huangguo/?ac=subsearch&${params.toString()}`);
+      const data = await response.json();
+      if (!response.ok) {
+        setSubStatus(`搜索失败：${data.error || response.status}`);
+        return;
+      }
+      const list = Array.isArray(data.list) ? data.list : [];
+      setSubResults(list.slice(0, 8));
+      setSubStatus(list.length ? `找到 ${list.length} 条字幕` : "没有找到在线字幕");
+    } catch (error) {
+      setSubStatus(`搜索失败：${String(error).slice(0, 60)}`);
+    } finally {
+      setSubSearching(false);
+    }
+  };
+
+  const loadOnlineSubtitle = async (fileId: number) => {
+    setSubStatus("下载字幕中…");
+    try {
+      const response = await fetch(`/huangguo/?ac=subdownload&file=${fileId}`);
+      const data = await response.json();
+      if (!response.ok || !data.content) {
+        setSubStatus(`下载失败：${data.error || response.status}`);
+        return;
+      }
+      const cues = parseSubtitleText(String(data.content));
+      if (!cues.length) {
+        setSubStatus("字幕解析失败，换一条试试");
+        return;
+      }
+      setSubCues(cues);
+      setSubOffset(0);
+      setSubStatus(
+        `已载入 ${cues.length} 行（${data.language || "未知语言"}）`
+      );
+    } catch (error) {
+      setSubStatus(`下载失败：${String(error).slice(0, 60)}`);
+    }
+  };
+
   const translateSubtitle = async () => {
     if (!subCues.length || subTranslating) return;
     if (looksChineseCues(subCues)) {
@@ -1626,6 +1685,13 @@ function PlayerPage() {
                     />
                     <Button
                       size="sm"
+                      variant="default"
+                      disabled={subSearching}
+                      onClick={() => void searchOnlineSubtitles()}>
+                      {subSearching ? "搜索中…" : "在线字幕"}
+                    </Button>
+                    <Button
+                      size="sm"
                       variant="outline"
                       disabled={!subCues.length || subTranslating}
                       onClick={() => void translateSubtitle()}>
@@ -1660,6 +1726,21 @@ function PlayerPage() {
                       </Button>
                     )}
                   </div>
+
+                  {subResults.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {subResults.map((item) => (
+                        <Button
+                          key={item.fileId}
+                          size="sm"
+                          variant="outline"
+                          className="text-xs h-8"
+                          onClick={() => void loadOnlineSubtitle(item.fileId)}>
+                          {item.language}·{item.release || item.fileName}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
 
                   {subStatus && (
                     <p className="text-xs text-muted-foreground">{subStatus}</p>

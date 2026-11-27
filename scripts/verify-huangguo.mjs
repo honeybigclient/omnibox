@@ -497,6 +497,35 @@ globalThis.fetch = async (input, init = {}) => {
     return new Response("not found", { status: 404 });
   }
 
+  if (parsed.hostname === "api.opensubtitles.com") {
+    if (parsed.pathname === "/api/v1/subtitles") {
+      return json({
+        data: [
+          {
+            attributes: {
+              language: "zh-cn",
+              release: "Interstellar.2014.1080p",
+              download_count: 4321,
+              format: "srt",
+              files: [{ file_id: 123456, file_name: "interstellar.zh.srt" }],
+            },
+          },
+        ],
+      });
+    }
+    if (parsed.pathname === "/api/v1/download") {
+      return json({ link: "https://dl.test/zh.srt", language: "zh-cn" });
+    }
+    return json({}, 404);
+  }
+
+  if (parsed.hostname === "dl.test") {
+    return new Response(
+      "1\n00:00:01,000 --> 00:00:03,000\n你好，世界\n\n2\n00:00:04,000 --> 00:00:06,000\nHello again\n",
+      { status: 200, headers: { "Content-Type": "application/octet-stream" } }
+    );
+  }
+
   if (parsed.hostname === "api.deepseek.com") {
     const body = JSON.parse(String(init.body || "{}"));
     const last = String(
@@ -1253,6 +1282,48 @@ async function main() {
   path = "/huangguo/api.php/provide/vod/?ac=detail&ids=12527";
   result = await call(path);
   expect(result.body.list.length === 1, "normal detail still visible");
+
+  // 10g. 在线字幕：OpenSubtitles 搜索 + 下载。
+  const subEnv = { OPENSUBTITLES_API_KEY: "test-os-key" };
+  const searchRes = await onRequest({
+    request: new Request(
+      "https://app.test/huangguo/?ac=subsearch&title=Interstellar&year=2014&type=movie",
+      {
+        headers: {
+          "Cf-Access-Authenticated-User-Email": "user@test",
+          "Api-Key": "test-os-key",
+        },
+      }
+    ),
+    env: { ...baseEnv, ...subEnv },
+    waitUntil() {},
+  });
+  const searchBody = await searchRes.json();
+  console.log("  [10g] 在线字幕搜索:", JSON.stringify(searchBody));
+  expect(searchBody.list.length === 1, "subsearch row count");
+  expect(searchBody.list[0].fileId === 123456, "subsearch file id");
+  expect(searchBody.list[0].language === "zh-cn", "subsearch language");
+
+  const dlRes = await onRequest({
+    request: new Request("https://app.test/huangguo/?ac=subdownload&file=123456", {
+      headers: { "Cf-Access-Authenticated-User-Email": "user@test" },
+    }),
+    env: { ...baseEnv, ...subEnv },
+    waitUntil() {},
+  });
+  const dlBody = await dlRes.json();
+  console.log("  [10h] 在线字幕下载:", JSON.stringify(dlBody).slice(0, 120));
+  expect(dlBody.code === 1 && dlBody.content.includes("你好，世界"), "subdownload content");
+
+  // 没配 key 时要明确提示，而不是静默失败。
+  const noKeyRes = await onRequest({
+    request: new Request("https://app.test/huangguo/?ac=subsearch&title=x", {
+      headers: { "Cf-Access-Authenticated-User-Email": "user@test" },
+    }),
+    env: { ...baseEnv },
+    waitUntil() {},
+  });
+  expect(noKeyRes.status === 500, "subsearch without key 500");
 
   // 10e. 字幕翻译：走 DeepSeek 接口，返回逐行译文。
   const translateEnv = { DEEPSEEK_API_KEY: "test-key" };
