@@ -18,6 +18,8 @@ const ProxySettings: React.FC = () => {
   const [proxyList, setProxyList] = useState<ProxyItem[]>([]);
   const [selectedProxy, setSelectedProxy] = useState<string>("");
   const [newProxy, setNewProxy] = useState<ProxyItem>({ name: "", url: "" });
+  // 采集站（非黄果的源）是否也走我们自己的代理。默认关。
+  const [maccmsProxy, setMaccmsProxy] = useState(false);
   const handleSelectProxy = (url: string) => {
     setSelectedProxy(url);
     localStorage.setItem(PROXY_SELECTED_KEY, url);
@@ -28,7 +30,13 @@ const ProxySettings: React.FC = () => {
     const list = JSON.parse(localStorage.getItem(PROXY_LIST_KEY) || "[]");
     setProxyList(list);
     setSelectedProxy(localStorage.getItem(PROXY_SELECTED_KEY) || "");
+    setMaccmsProxy(localStorage.getItem("maccmsProxy") === "1");
   }, []);
+
+  const toggleMaccmsProxy = (checked: boolean) => {
+    setMaccmsProxy(checked);
+    localStorage.setItem("maccmsProxy", checked ? "1" : "0");
+  };
 
   const handleAddProxy = () => {
     if (!newProxy.name.trim() || !newProxy.url.trim()) return;
@@ -61,6 +69,22 @@ const ProxySettings: React.FC = () => {
             </Button>
           </div>
           <div className="text-xs text-gray-500">留空即不代理，代理地址需支持M3U8转发</div>
+
+          <div className="mt-4 rounded-sm border border-border/60 p-3 space-y-1">
+            <label className="flex items-center gap-2 cursor-pointer text-sm">
+              <input
+                type="checkbox"
+                checked={maccmsProxy}
+                onChange={(event) => toggleMaccmsProxy(event.target.checked)}
+              />
+              采集站也走本站代理（进阶）
+            </label>
+            <p className="text-xs text-gray-500">
+              黄果以外的源默认直连它自己的服务器。如果某个源卡，可以打开这个开关，
+              让片源分片从 Cloudflare 中转并缓存。注意：会占用 Pages 免费额度里的请求数，
+              慢源不一定变快，可以随时关掉。
+            </p>
+          </div>
         </div>
       </div>
       <div className="space-y-2">

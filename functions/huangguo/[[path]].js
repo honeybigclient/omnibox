@@ -3132,6 +3132,189 @@ async function handleDetail(url, pool, env) {
   }
 }
 
+/**
+ * 字幕翻译：把一批字幕行翻成中文（默认用 DeepSeek）。
+ *
+ * 需要环境变量 DEEPSEEK_API_KEY；可选 DEEPSEEK_BASE（默认 https://api.deepseek.com）
+ * 与 DEEPSEEK_MODEL（默认 deepseek-chat）。
+ * 相同文本会被缓存 30 天，同一集重复翻译不重复计费。
+ */
+async function handleTranslate(url, request, env) {
+  const access = await checkAccess(request, env);
+  if (!access.ok) {
+    return jsonResponse({ error: access.error || "无权限" }, access.status || 403);
+  }
+
+  const apiKey = String((env && env.DEEPSEEK_API_KEY) || "").trim();
+  if (!apiKey) {
+    return jsonResponse(
+      { error: "未配置 DEEPSEEK_API_KEY，字幕翻译不可用" },
+      500
+    );
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "请求体不是 JSON" }, 400);
+  }
+
+  const items = Array.isArray(body && body.items) ? body.items : [];
+  if (!items.length) return jsonResponse({ items: [] });
+  if (items.length > 200) {
+    return jsonResponse({ error: "一次最多 200 行" }, 400);
+  }
+
+  const target = String((body && body.to) || "zh").slice(0, 12);
+  const base = String((env && env.DEEPSEEK_BASE) || "https://api.deepseek.com")
+    .trim()
+    .replace(/\/+$/, "");
+  const model = String((env && env.DEEPSEEK_MODEL) || "deepseek-chat");
+
+  // 先查缓存：同一句字幕翻过一次就不再花钱。
+  const out = new Array(items.length).fill("");
+  const pending = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const text = String((items[i] && items[i].text) || "").trim();
+    if (!text) continue;
+    const cacheKey = `https://hg-tr.internal/v1/${model}/${hashText(text + "|" + target)}`;
+    let hit = null;
+    if (typeof caches !== "undefined" && caches.default) {
+      try {
+        const cached = await caches.default.match(cacheKey);
+        if (cached) hit = String(await cached.text());
+      } catch {
+        hit = null;
+      }
+    }
+    if (hit) {
+      out[i] = hit;
+    } else if (looksChinese(text)) {
+      // 已经是中文的字幕原样保留，不花翻译的钱。
+      out[i] = text;
+    } else {
+      pending.push({ index: i, text, cacheKey });
+    }
+  }
+
+  if (pending.length) {
+    const numbered = pending
+      .map((item, index) => `${index + 1}. ${item.text}`)
+      .join("\n");
+
+    let response;
+    try {
+      response = await fetchWithTimeout(
+        `${base}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.2,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "你是字幕翻译。把用户给的每行字幕翻译成简体中文，" +
+                  "保持行数和编号不变，只输出 JSON 数组，格式为" +
+                  ' [{"i":1,"t":"译文"}]，不要输出任何解释。',
+              },
+              { role: "user", content: numbered },
+            ],
+          }),
+        },
+        20000
+      );
+    } catch (error) {
+      return jsonResponse(
+        { error: "翻译请求失败", message: String((error && error.message) || error) },
+        502
+      );
+    }
+
+    if (!response.ok) {
+      const detail = String(await response.text()).slice(0, 200);
+      return jsonResponse(
+        { error: `翻译接口返回 HTTP ${response.status}`, detail },
+        502
+      );
+    }
+
+    const payload = await response.json().catch(() => null);
+    const content =
+      (payload &&
+        payload.choices &&
+        payload.choices[0] &&
+        payload.choices[0].message &&
+        payload.choices[0].message.content) ||
+      "";
+    let parsed = [];
+    try {
+      const match = String(content).match(/\[[\s\S]*\]/);
+      parsed = match ? JSON.parse(match[0]) : [];
+    } catch {
+      parsed = [];
+    }
+
+    for (let k = 0; k < pending.length; k += 1) {
+      const entry =
+        parsed.find((row) => Number(row && row.i) === k + 1) || parsed[k] || null;
+      const translated = String((entry && (entry.t || entry.text)) || "").trim();
+      if (!translated) continue;
+      out[pending[k].index] = translated;
+      if (typeof caches !== "undefined" && caches.default) {
+        try {
+          await caches.default.put(
+            pending[k].cacheKey,
+            new Response(translated, {
+              headers: {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "public, max-age=2592000",
+              },
+            })
+          );
+        } catch {
+          // 缓存写不进去就算了。
+        }
+      }
+    }
+  }
+
+  return jsonResponse({ items: out.map((text) => ({ text })) });
+}
+
+/** 判断一行字幕是不是已经是中文（CJK 占比够高就当成中文，直接跳过翻译）。 */
+function looksChinese(text) {
+  const value = String(text || "");
+  if (!value.trim()) return false;
+  let cjk = 0;
+  let letters = 0;
+  for (const char of value) {
+    const code = char.codePointAt(0) || 0;
+    if (code >= 0x4e00 && code <= 0x9fff) cjk += 1;
+    else if (/[a-zA-Z]/.test(char)) letters += 1;
+  }
+  if (!cjk) return false;
+  // 中文为主、英文只是零星点缀（人名/缩写）时也算中文。
+  return cjk / (cjk + letters) >= 0.5;
+}
+
+function hashText(value) {
+  // 简单稳定的字符串哈希，够做缓存键用。
+  let hash = 0x811c9dc5;
+  const text = String(value || "");
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16);
+}
+
 /** 已登录用户把任意播放地址换成带签名的代理地址（给浏览器解析出的地址用）。 */
 async function handleSignProxy(url, request, env) {
   if (!getEmail(request)) {
@@ -4171,6 +4354,21 @@ async function handleStream(url, request, env) {
   const range = request && request.headers ? request.headers.get("range") : null;
   if (range) headers.Range = range;
 
+  // 分片/密钥走代理时顺手在边缘缓存一会儿：拖动进度条、回看同一个位置会命中这里，
+  // 少一次跨境回源，观感会顺很多。
+  const cacheable = !/m3u8/.test(String(src).toLowerCase());
+  const cacheUrl = cacheable
+    ? `https://hg-seg.internal/${encodeURIComponent(src)}`
+    : "";
+  if (cacheable && typeof caches !== "undefined" && caches.default) {
+    try {
+      const hit = await caches.default.match(cacheUrl);
+      if (hit) return hit;
+    } catch {
+      // 缓存读失败就正常回源。
+    }
+  }
+
   let response;
   try {
     response = await fetchWithTimeout(src, { headers }, 15000);
@@ -4229,7 +4427,29 @@ async function handleStream(url, request, env) {
     const value = response.headers.get(name);
     if (value) out.set(name, value);
   }
-  out.set("Cache-Control", "private, max-age=300");
+  out.set("Cache-Control", "public, max-age=3600");
+
+  // 把成功的分片写进边缘缓存：拖动进度条 / 回看同一段时直接命中，少一次回源。
+  if (
+    cacheable &&
+    response.status === 200 &&
+    typeof caches !== "undefined" &&
+    caches.default
+  ) {
+    try {
+      const clone = response.clone();
+      await caches.default.put(
+        cacheUrl,
+        new Response(clone.body, {
+          status: 200,
+          headers: { ...CORS, "cache-control": "public, max-age=3600" },
+        })
+      );
+    } catch {
+      // 缓存写失败不影响本次播放。
+    }
+  }
+
   const body =
     request && request.method === "HEAD" ? null : response.body;
   return new Response(body, { status: response.status, headers: out });
@@ -5746,6 +5966,10 @@ export async function onRequest(context) {
 
   if (ac === "signproxy") {
     return handleSignProxy(url, request, env);
+  }
+
+  if (ac === "translate" && request.method === "POST") {
+    return handleTranslate(url, request, env);
   }
 
   if (ac === "upstreams") {

@@ -2,9 +2,10 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import Artplayer from "artplayer";
 import Hls from "hls.js";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { ArrowUpDown, ChevronRight } from "lucide-react";
+import { ArrowUpDown, ChevronRight , Subtitles } from "lucide-react";
 import { Movie, ApiSite } from "@/types";
 
 import { API_SITES } from "@/config/apiSites";
@@ -90,6 +91,109 @@ interface PlayHistoryItem {
 }
 
 // --- Main Player Page Component ---
+interface SubCue {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** 解析 SRT / VTT 文本为字幕条目。 */
+function parseSubtitleText(raw: string): SubCue[] {
+  const text = String(raw || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n?/g, "\n");
+  const blocks = text.split(/\n{2,}/);
+  const cues: SubCue[] = [];
+
+  const toSeconds = (value: string) => {
+    const m = value
+      .trim()
+      .match(/(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})/);
+    if (!m) return null;
+    return (
+      Number(m[1]) * 3600 +
+      Number(m[2]) * 60 +
+      Number(m[3]) +
+      Number(m[4].padEnd(3, "0")) / 1000
+    );
+  };
+
+  for (const block of blocks) {
+    const lines = block.split("\n").filter((line) => line.trim());
+    if (!lines.length) continue;
+    const timeLineIndex = lines.findIndex((line) => line.includes("-->"));
+    if (timeLineIndex < 0) continue;
+    const [from, to] = lines[timeLineIndex].split("-->");
+    const start = toSeconds(from || "");
+    const end = toSeconds(to || "");
+    if (start === null || end === null) continue;
+    const body = lines
+      .slice(timeLineIndex + 1)
+      .join("\n")
+      .replace(/<[^>]+>/g, "")
+      .trim();
+    if (!body) continue;
+    cues.push({ start, end, text: body });
+  }
+  return cues;
+}
+
+function formatVttTime(seconds: number): string {
+  const total = Math.max(0, seconds);
+  const hh = Math.floor(total / 3600);
+  const mm = Math.floor((total % 3600) / 60);
+  const ss = Math.floor(total % 60);
+  const ms = Math.round((total - Math.floor(total)) * 1000);
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(
+    ss
+  ).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
+}
+
+function buildVtt(cues: SubCue[], offsetSeconds = 0): string {
+  const body = cues
+    .map((cue, index) => {
+      const start = Math.max(0, cue.start + offsetSeconds);
+      const end = Math.max(start + 0.5, cue.end + offsetSeconds);
+      return `${index + 1}\n${formatVttTime(start)} --> ${formatVttTime(end)}\n${
+        cue.text
+      }`;
+    })
+    .join("\n\n");
+  return `WEBVTT\n\n${body}\n`;
+}
+
+/** 判断一批字幕是不是已经是中文（按行统计，过半即视为中文剧）。 */
+function looksChineseCues(cues: SubCue[]): boolean {
+  if (!cues.length) return false;
+  let chinese = 0;
+  for (const cue of cues) {
+    let cjk = 0;
+    let letters = 0;
+    for (const char of cue.text) {
+      const code = char.codePointAt(0) || 0;
+      if (code >= 0x4e00 && code <= 0x9fff) cjk += 1;
+      else if (/[a-zA-Z]/.test(char)) letters += 1;
+    }
+    if (cjk && cjk / (cjk + letters) >= 0.5) chinese += 1;
+  }
+  return chinese / cues.length >= 0.5;
+}
+
+/** 开启「采集站走代理」时，给非黄果的播放地址加 proxy=1。 */
+function applyMaccmsProxy(target: string): string {
+  try {
+    if (localStorage.getItem("maccmsProxy") !== "1") return target;
+    const u = new URL(target, window.location.origin);
+    if (!u.pathname.endsWith("/huangguo/play.m3u8")) return target;
+    const up = u.searchParams.get("up") || "";
+    if (!up || up === "huangguo") return target;
+    u.searchParams.set("proxy", "1");
+    return u.toString();
+  } catch {
+    return target;
+  }
+}
+
 // 黄果族的源：线上同步出来的 "hg_*"，以及原生的 "huangguo"。
 // 站内切源（包括播放失败自动切）只在这族里做，避免跳到别的采集站的枪版片源。
 function isHuangguoFamilyKey(key: string) {
@@ -386,6 +490,12 @@ function PlayerPage() {
   // Hls 实例。旧的实例还挂在同一个 video 上继续吐分片，就会出现"点了第二集却还在
   // 放第一集"。这里统一在挂新实例前把旧的拆干净。
   const hlsCleanupRef = useRef<(() => void) | null>(null);
+  // 字幕：本地文件/SRT 载入 + 翻译成中文 + 时间轴微调
+  const [subCues, setSubCues] = useState<SubCue[]>([]);
+  const [subOffset, setSubOffset] = useState(0);
+  const [subTranslating, setSubTranslating] = useState(false);
+  const [subStatus, setSubStatus] = useState("");
+  const subUrlRef = useRef<string | null>(null);
   const needRecreateRef = useRef(true);
   const fullscreenTimerRef = useRef<number | null>(null);
   if (playerIdentityRef.current !== playerIdentity) {
@@ -410,7 +520,7 @@ function PlayerPage() {
             }
             hlsCleanupRef.current = null;
           }
-          void existing.switchUrl(currentSource).catch(() => {
+          void existing.switchUrl(applyMaccmsProxy(currentSource)).catch(() => {
             failoverRef.current("切换剧集失败");
           });
         }
@@ -428,9 +538,10 @@ function PlayerPage() {
       const currentEpisodeNumber = sortedEpisodes.find((ep) => ep.url === currentSource)?.number;
       const playerId = `morphotv-${vodId}-${sourceKey || "default"}-${currentEpisodeNumber || "1"}`;
 
+      const playUrl = applyMaccmsProxy(currentSource);
       const art = new Artplayer({
         container: artRef.current,
-        url: currentSource,
+        url: playUrl,
         setting: true,
         autoplay: true,
         pip: true,
@@ -1104,6 +1215,89 @@ function PlayerPage() {
     });
   };
 
+  // 字幕变更时重建 VTT 并挂到播放器
+  useEffect(() => {
+    const art = playerRef.current;
+    if (!art) return;
+    if (!subCues.length) {
+      if (subUrlRef.current) {
+        URL.revokeObjectURL(subUrlRef.current);
+        subUrlRef.current = null;
+      }
+      try {
+        art.subtitle.switch("");
+      } catch {
+        // 播放器还没准备好，忽略。
+      }
+      return;
+    }
+    const vtt = buildVtt(subCues, subOffset);
+    const blob = new Blob([vtt], { type: "text/vtt" });
+    const url = URL.createObjectURL(blob);
+    if (subUrlRef.current) URL.revokeObjectURL(subUrlRef.current);
+    subUrlRef.current = url;
+    try {
+      art.subtitle.switch(url, { type: "vtt" });
+    } catch {
+      // 同上。
+    }
+  }, [subCues, subOffset, currentSource]);
+
+  const loadSubtitleFile = async (file: File) => {
+    setSubStatus("解析中…");
+    const text = await file.text();
+    const cues = parseSubtitleText(text);
+    if (!cues.length) {
+      setSubStatus("没解析出字幕行（支持 .srt / .vtt）");
+      return;
+    }
+    setSubCues(cues);
+    setSubOffset(0);
+    setSubStatus(`已载入 ${cues.length} 行`);
+  };
+
+  const translateSubtitle = async () => {
+    if (!subCues.length || subTranslating) return;
+    if (looksChineseCues(subCues)) {
+      setSubStatus("这是中文字幕，不需要翻译");
+      return;
+    }
+    setSubTranslating(true);
+    setSubStatus("翻译中…");
+    try {
+      const batch = 20;
+      const next = [...subCues];
+      for (let i = 0; i < subCues.length; i += batch) {
+        const chunk = subCues.slice(i, i + batch);
+        const response = await fetch("/huangguo/?ac=translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: chunk.map((cue) => ({ text: cue.text })),
+            to: "zh",
+          }),
+        });
+        if (!response.ok) {
+          const detail = await response.text().catch(() => "");
+          throw new Error(`HTTP ${response.status} ${detail.slice(0, 80)}`);
+        }
+        const data = await response.json();
+        const rows = Array.isArray(data.items) ? data.items : [];
+        rows.forEach((row: { text?: string }, k: number) => {
+          const translated = String((row && row.text) || "").trim();
+          if (translated && chunk[k]) next[i + k] = { ...chunk[k], text: translated };
+        });
+        setSubStatus(`翻译中… ${Math.min(i + batch, subCues.length)}/${subCues.length}`);
+      }
+      setSubCues(next);
+      setSubStatus("翻译完成");
+    } catch (error) {
+      setSubStatus(`翻译失败：${String(error).slice(0, 80)}`);
+    } finally {
+      setSubTranslating(false);
+    }
+  };
+
   const handleEpisodeSelect = (episode: Episode) => {
     setCurrentSource(episode.url);
     setSearchParams({ vodId: vodId!, epNum: encodeURIComponent(episode.number), source: sourceKey || "" }, { replace: true });
@@ -1405,6 +1599,74 @@ function PlayerPage() {
                       </div>
                     </ScrollArea>
                 
+                </CardContent>
+              </Card>
+              {/* 字幕 */}
+              <Card className="border-border/50 bg-card/50 p-0">
+                <CardContent className="p-4 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Subtitles className="w-5 h-5" />
+                    <h3 className="font-semibold text-lg">字幕</h3>
+                    {subCues.length > 0 && (
+                      <Badge variant="outline" className="border-border/50 bg-background/50">
+                        {subCues.length} 行
+                      </Badge>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      type="file"
+                      accept=".srt,.vtt,text/plain"
+                      className="h-9 max-w-[220px] cursor-pointer"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void loadSubtitleFile(file);
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!subCues.length || subTranslating}
+                      onClick={() => void translateSubtitle()}>
+                      {subTranslating ? "翻译中…" : "翻译成中文"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setSubOffset((value) => Number((value - 0.5).toFixed(1)))}>
+                      -0.5s
+                    </Button>
+                    <span className="text-sm text-muted-foreground w-14 text-center">
+                      {subOffset > 0 ? "+" : ""}
+                      {subOffset.toFixed(1)}s
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setSubOffset((value) => Number((value + 0.5).toFixed(1)))}>
+                      +0.5s
+                    </Button>
+                    {subCues.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setSubCues([]);
+                          setSubOffset(0);
+                          setSubStatus("");
+                        }}>
+                        清除
+                      </Button>
+                    )}
+                  </div>
+
+                  {subStatus && (
+                    <p className="text-xs text-muted-foreground">{subStatus}</p>
+                  )}
+                  <p className="text-xs text-muted-foreground">
+                    支持 .srt / .vtt。翻译需要先在 Cloudflare 配置 DEEPSEEK_API_KEY。
+                  </p>
                 </CardContent>
               </Card>
               {/* 采集站切换 */}

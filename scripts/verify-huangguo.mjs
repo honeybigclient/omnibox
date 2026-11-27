@@ -497,6 +497,21 @@ globalThis.fetch = async (input, init = {}) => {
     return new Response("not found", { status: 404 });
   }
 
+  if (parsed.hostname === "api.deepseek.com") {
+    const body = JSON.parse(String(init.body || "{}"));
+    const last = String(
+      (body.messages && body.messages[body.messages.length - 1]?.content) || ""
+    );
+    const lines = last.split("\n").filter(Boolean);
+    const items = lines.map((line, index) => {
+      const text = line.replace(/^\d+\.\s*/, "");
+      return { i: index + 1, t: `译:${text}` };
+    });
+    return json({
+      choices: [{ message: { content: JSON.stringify(items) } }],
+    });
+  }
+
   if (parsed.hostname === "native.test") {
     // Worker 的封面解密代理。
     if (parsed.pathname === "/media") {
@@ -1238,6 +1253,54 @@ async function main() {
   path = "/huangguo/api.php/provide/vod/?ac=detail&ids=12527";
   result = await call(path);
   expect(result.body.list.length === 1, "normal detail still visible");
+
+  // 10e. 字幕翻译：走 DeepSeek 接口，返回逐行译文。
+  const translateEnv = { DEEPSEEK_API_KEY: "test-key" };
+  const translateReq = new Request("https://app.test/huangguo/?ac=translate", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Cf-Access-Authenticated-User-Email": "user@test",
+    },
+    body: JSON.stringify({
+      items: [{ text: "Hello" }, { text: "Goodbye" }],
+      to: "zh",
+    }),
+  });
+  const translateRes = await onRequest({
+    request: translateReq,
+    env: { ...baseEnv, ...translateEnv },
+    waitUntil() {},
+  });
+  const translateBody = await translateRes.json();
+  console.log("  [10e] 字幕翻译:", JSON.stringify(translateBody));
+  expect(translateBody.items.length === 2, "translate row count");
+  expect(translateBody.items[0].text === "译:Hello", "translate first line");
+
+  // 10f. 已经是中文的行原样返回，不送去翻译（中文剧不该花钱）。
+  const zhReq = new Request("https://app.test/huangguo/?ac=translate", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Cf-Access-Authenticated-User-Email": "user@test",
+    },
+    body: JSON.stringify({
+      items: [{ text: "你好，今天怎么样？" }, { text: "Hello" }],
+      to: "zh",
+    }),
+  });
+  const zhRes = await onRequest({
+    request: zhReq,
+    env: { ...baseEnv, DEEPSEEK_API_KEY: "test-key" },
+    waitUntil() {},
+  });
+  const zhBody = await zhRes.json();
+  console.log("  [10f] 中文行不翻译:", JSON.stringify(zhBody));
+  expect(
+    zhBody.items[0].text === "你好，今天怎么样？",
+    "chinese line stays untouched"
+  );
+  expect(zhBody.items[1].text === "译:Hello", "english line still translated");
 
   // 11. 确实没有内容：code 1 + 没有找到内容。
   path = "/huangguo/api.php/provide/vod/?ac=detail&ids=alpha~9999";
